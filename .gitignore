@@ -1,0 +1,9 @@
+monenv/
+venv/
+__pycache__/
+*.pyc
+.vscode/
+.env
+dist/
+uploaded_files/
+saved_model/
