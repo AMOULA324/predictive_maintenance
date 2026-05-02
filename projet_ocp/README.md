@@ -66,7 +66,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 
 # Démarrer le serveur API
-uvicorn main:app --reload --port 8000
+uvicorn main:app --port 8000
 ```
 
 L'API sera disponible sur : http://localhost:8000

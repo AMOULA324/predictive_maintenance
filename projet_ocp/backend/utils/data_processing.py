@@ -1,141 +1,284 @@
 # ============================================================
 # utils/data_processing.py
-# Traitement et nettoyage des données capteurs Excel
+# Chargement, nettoyage et labellisation des donnees capteurs
 # ============================================================
 
-import pandas as pd
 import numpy as np
-from typing import Tuple, List, Dict, Any
+import pandas as pd
+from typing import Tuple, Dict, List
+from utils.thresholds import (SENSORS_CONFIG, FEATURE_COLS, LABEL_COL,
+                               FAULT_CODES, FAULT_THRESHOLD)
+
+# Frequence 2 min
+FREQ_MIN   = 2
+STEPS_PH   = 60 // FREQ_MIN   # 30 pas/heure
+
+# Parametres de detection d episodes de panne
+MIN_EPISODE_STEPS = 5          # duree minimale panne = 10 min
+MERGE_GAP_STEPS   = 15         # fusion si ecart < 30 min
 
 
-import re
+# ─────────────────────────────────────────────────────────────
+# 1. CHARGEMENT
+# ─────────────────────────────────────────────────────────────
 
-def clean_column_name(c: str) -> str:
-    c = str(c).replace("CH994.P1.", "").replace("CH994.P2.", "")
-    c = re.sub(r"\s*\(.*?\)", "", c)
-    return c.strip()
+# Mapping explicite : noms de colonnes connus → nom interne
+_COL_ALIASES = {
+    # Date
+    "heure":                    "Date",
+    "date":                     "Date",
+    "horodatage":               "Date",
+    "timestamp":                "Date",
+    # Capteurs (noms complets avec suffixes unites)
+    "regime_moteur_rpm":        "Regime_moteur",
+    "regime_moteur":            "Regime_moteur",
+    "pression_huile_kpa":       "Pression_huile",
+    "pression_huile":           "Pression_huile",
+    "temp_refroidissement_c":   "Temp_refroid",
+    "temp_refroid":             "Temp_refroid",
+    "temp_refroidissement":     "Temp_refroid",
+    "regime_convertisseur_rpm": "Regime_conv",
+    "regime_conv":              "Regime_conv",
+    "regime_convertisseur":     "Regime_conv",
+    "temp_convertisseur_c":     "Temp_conv",
+    "temp_conv":                "Temp_conv",
+    "temp_convertisseur":       "Temp_conv",
+    "temp_huile_direction_c":   "Temp_huile_dir",
+    "temp_huile_dir":           "Temp_huile_dir",
+    "temp_huile_direction":     "Temp_huile_dir",
+    # Label
+    "panne":                    LABEL_COL,
+    "label":                    LABEL_COL,
+    "defaut":                   LABEL_COL,
+    "fault":                    LABEL_COL,
+}
 
-def load_excel_file(filepath: str) -> pd.DataFrame:
+
+def load_data(filepath: str) -> pd.DataFrame:
     """
-    Charge un fichier Excel et retourne un DataFrame pandas.
-    Gère les en-têtes complexes et les noms de colonnes (Heure ou Date).
+    Charge le fichier Excel capteurs.
+    Gere plusieurs formats de noms de colonnes via _COL_ALIASES.
+    Si le mapping explicite echoue, renomme par position.
+    Conserve la colonne Label/panne si presente.
     """
-    try:
-        # Chercher la ligne d'en-tête (qui contient 'Date' ou 'Heure')
-        temp_df = pd.read_excel(filepath, nrows=30, header=None)
-        header_row = 0
-        for i in range(len(temp_df)):
-            row_vals = [str(x).lower() for x in temp_df.iloc[i].fillna("").values]
-            if "date" in row_vals or "heure" in row_vals:
-                header_row = i
-                break
+    # Detecter la ligne d en-tete
+    raw = pd.read_excel(filepath, nrows=5, header=None)
+    header_row = 0
+    for i in range(len(raw)):
+        vals = [str(v).lower() for v in raw.iloc[i].fillna("").values]
+        if any(k in " ".join(vals) for k in ["date", "heure", "regime", "temp"]):
+            header_row = i
+            break
 
-        df = pd.read_excel(filepath, header=header_row)
+    df = pd.read_excel(filepath, header=header_row)
+    df = df.dropna(how="all").reset_index(drop=True)
 
-        if "Heure" in df.columns and "Date" not in df.columns:
-            df.rename(columns={"Heure": "Date"}, inplace=True)
+    # Mapping explicite via _COL_ALIASES
+    rename_map = {}
+    for c in df.columns:
+        key = str(c).lower().strip()
+        if key in _COL_ALIASES:
+            rename_map[c] = _COL_ALIASES[key]
+    if rename_map:
+        df.rename(columns=rename_map, inplace=True)
 
-        if "Date" in df.columns:
-            df["Date"] = pd.to_datetime(df["Date"])
+    # Si des colonnes FEATURE_COLS sont encore manquantes → renommage positionnel
+    if not all(c in df.columns for c in FEATURE_COLS):
+        known = {"Date", LABEL_COL} | set(FEATURE_COLS)
+        non_mapped = [c for c in df.columns if c not in known]
+        missing_feat = [c for c in FEATURE_COLS if c not in df.columns]
+        for i, target in enumerate(missing_feat):
+            if i < len(non_mapped):
+                df.rename(columns={non_mapped[i]: target}, inplace=True)
 
-        df = df.dropna(how="all")          # Supprimer les lignes vides
-        if "Date" in df.columns:
-            df = df.sort_values("Date")        # Trier par date
-        df = df.reset_index(drop=True)
-        
-        # Nettoyer complètement les noms de colonnes
-        df.columns = [clean_column_name(c) for c in df.columns]
-        return df
-    except Exception as e:
-        raise ValueError(f"Erreur lors du chargement du fichier: {str(e)}")
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df = df[df["Date"].notna()].sort_values("Date").reset_index(drop=True)
+
+    return df
 
 
-def check_file_content(df: pd.DataFrame, required_columns: List[str]) -> Dict[str, Any]:
+# ─────────────────────────────────────────────────────────────
+# 2. NETTOYAGE
+# ─────────────────────────────────────────────────────────────
+
+def clean_data(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Vérifie si le fichier contient les colonnes nécessaires.
-    Retourne un rapport de validation.
-    """
-    existing_cols = list(df.columns)
-    missing = [col for col in required_columns if col not in existing_cols]
-    
-    return {
-        "valid": len(missing) == 0,
-        "columns_found": existing_cols,
-        "columns_missing": missing,
-        "rows": len(df),
-        "date_range": {
-            "start": str(df["Date"].min()) if "Date" in df.columns else None,
-            "end":   str(df["Date"].max()) if "Date" in df.columns else None,
-        }
-    }
-
-
-def detect_sensor_faults(df: pd.DataFrame, sensor_col: str) -> Dict[str, Any]:
-    """
-    Détecte les défauts d'un capteur (valeurs manquantes, valeurs anormales).
-    Un capteur est considéré défaillant si > 5% de ses valeurs sont NaN.
-    """
-    total = len(df)
-    missing = df[sensor_col].isna().sum()
-    fault_pct = (missing / total) * 100
-
-    # Détection de valeurs aberrantes (outliers) via IQR
-    q1 = df[sensor_col].quantile(0.25)
-    q3 = df[sensor_col].quantile(0.75)
-    iqr = q3 - q1
-    outliers = ((df[sensor_col] < q1 - 3 * iqr) | (df[sensor_col] > q3 + 3 * iqr)).sum()
-
-    return {
-        "sensor": sensor_col,
-        "total_readings": total,
-        "missing_count": int(missing),
-        "fault_percentage": round(float(fault_pct), 2),
-        "is_faulty": fault_pct > 5,
-        "outliers_count": int(outliers),
-    }
-
-
-def prepare_sequences(data: np.ndarray, window_size: int = 168, horizon: int = 168) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Prépare les séquences pour le modèle LSTM.
-    window_size = 168 (7 jours × 24h) : fenêtre de passé
-    horizon = 168 (7 jours × 24h) : prédiction future
-    """
-    X, y = [], []
-    for i in range(len(data) - window_size - horizon):
-        X.append(data[i : i + window_size])                    # fenêtre passée
-        y.append(data[i + window_size : i + window_size + horizon])  # valeurs futures
-    return np.array(X), np.array(y)
-
-
-def normalize_data(df: pd.DataFrame, columns: List[str]) -> Tuple[np.ndarray, Dict]:
-    """
-    Normalise les données entre 0 et 1 (Min-Max scaling).
-    Retourne les données normalisées + les paramètres pour dé-normaliser.
-    """
-    params = {}
-    result = df[columns].copy().astype(float)
-
-    for col in columns:
-        col_min = result[col].min()
-        col_max = result[col].max()
-        result[col] = (result[col] - col_min) / (col_max - col_min + 1e-8)
-        params[col] = {"min": float(col_min), "max": float(col_max)}
-
-    return result.values, params
-
-
-def denormalize(values: np.ndarray, col_name: str, params: Dict) -> np.ndarray:
-    """Dé-normalise les valeurs prédites."""
-    p = params[col_name]
-    return values * (p["max"] - p["min"] + 1e-8) + p["min"]
-
-
-def df_to_json_records(df: pd.DataFrame, date_col: str = "Date") -> List[Dict]:
-    """
-    Convertit un DataFrame en liste de dictionnaires JSON-sérialisables.
+    - Convertit les capteurs en float
+    - Remplace les valeurs codes electroniques par NaN
+    - Interpole les trous (ffill + bfill)
+    - Supprime les valeurs physiquement impossibles
     """
     df = df.copy()
-    if date_col in df.columns:
-        df[date_col] = df[date_col].astype(str)
-    return df.to_dict(orient="records")
+    for col in FEATURE_COLS:
+        if col not in df.columns:
+            continue
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+        # Valeurs codes electroniques
+        df[col] = df[col].replace(FAULT_CODES, np.nan)
+        df.loc[df[col] < FAULT_THRESHOLD, col] = np.nan
+
+        # Valeurs physiquement impossibles
+        cfg = SENSORS_CONFIG[col]
+        lo  = cfg.get("min_abs", -9999)
+        hi  = cfg.get("alarm", 99999) * 3
+        df.loc[(df[col] < lo) | (df[col] > hi), col] = np.nan
+
+    # Interpolation lineaire puis forward/backward fill
+    df[FEATURE_COLS] = (df[FEATURE_COLS]
+                        .interpolate(method="linear", limit=10)
+                        .ffill()
+                        .bfill()
+                        .fillna(0))
+    return df
+
+
+# ─────────────────────────────────────────────────────────────
+# 3. LABELLISATION
+# ─────────────────────────────────────────────────────────────
+
+def label_points(df: pd.DataFrame) -> np.ndarray:
+    """
+    Labellise chaque point selon les seuils officiels.
+    Retour : array int (N,) avec valeurs 0/1/2/3
+    """
+    N      = len(df)
+    labels = np.zeros(N, dtype=np.int32)
+
+    for col, cfg in SENSORS_CONFIG.items():
+        if col not in df.columns:
+            continue
+        vals = df[col].values
+        al   = cfg["alarm"]
+        mn   = cfg["min_normal"]
+        mx   = cfg["max_normal"]
+
+        if cfg["alarm_dir"] == "max":
+            # Critique si >= alarme
+            labels = np.where(vals >= al,
+                              np.maximum(labels, 3), labels)
+            # Anomalie si entre max_normal et alarme
+            labels = np.where((vals >= mx) & (vals < al),
+                              np.maximum(labels, 2), labels)
+            # Pre-alerte si entre 95% de max_normal et max_normal
+            thresh_prealert = mn + (mx - mn) * 0.90
+            labels = np.where((vals >= thresh_prealert) & (vals < mx),
+                              np.maximum(labels, 1), labels)
+        else:  # alarm_dir == "min"
+            labels = np.where(vals <= al,
+                              np.maximum(labels, 3), labels)
+            labels = np.where((vals <= mn) & (vals > al),
+                              np.maximum(labels, 2), labels)
+            thresh_prealert = mx - (mx - mn) * 0.90
+            labels = np.where((vals <= thresh_prealert) & (vals > mn),
+                              np.maximum(labels, 1), labels)
+
+    return labels
+
+
+def clean_episodes(labels: np.ndarray,
+                   min_steps: int = MIN_EPISODE_STEPS,
+                   merge_gap: int = MERGE_GAP_STEPS,
+                   anomaly_level: int = 2) -> np.ndarray:
+    """
+    Nettoie les episodes de panne :
+    1. Fusionne les episodes proches (gap < merge_gap pas)
+    2. Supprime les episodes trop courts (< min_steps pas)
+
+    Retourne un array binaire (0=Normal, 1=Anomalie)
+    """
+    binary = (labels >= anomaly_level).astype(np.int32)
+
+    # Etape 1 : fusion des gaps
+    in_event  = False
+    gap_count = 0
+    fused     = binary.copy()
+    for i in range(len(fused)):
+        if fused[i] == 1:
+            in_event  = True
+            gap_count = 0
+        elif in_event:
+            gap_count += 1
+            if gap_count <= merge_gap:
+                fused[i] = 1   # combler le gap
+            else:
+                in_event  = False
+                gap_count = 0
+
+    # Etape 2 : supprimer les episodes trop courts
+    cleaned   = fused.copy()
+    i = 0
+    while i < len(cleaned):
+        if cleaned[i] == 1:
+            j = i
+            while j < len(cleaned) and cleaned[j] == 1:
+                j += 1
+            if j - i < min_steps:
+                cleaned[i:j] = 0
+            i = j
+        else:
+            i += 1
+
+    return cleaned
+
+
+def build_target(binary_labels: np.ndarray,
+                 horizon_steps: int) -> np.ndarray:
+    """
+    Construit la variable cible :
+    y[i] = 1 si au moins un point de panne dans les
+           horizon_steps prochains pas.
+    """
+    N = len(binary_labels)
+    y = np.zeros(N, dtype=np.int32)
+    # Cumul inverse : si un 1 existe dans la fenetre future
+    cum = np.zeros(N + horizon_steps, dtype=np.int32)
+    cum[:N] = binary_labels
+    for i in range(N - 1, -1, -1):
+        y[i] = int(cum[i : i + horizon_steps].max() > 0)
+    return y
+
+
+# ─────────────────────────────────────────────────────────────
+# 4. CONSTRUCTION DES SEQUENCES
+# ─────────────────────────────────────────────────────────────
+
+def build_sequences(feats_norm: np.ndarray,
+                    targets: np.ndarray,
+                    window: int,
+                    stride: int = 1) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Construit les sequences glissantes.
+
+    feats_norm : (N, 54) normalise
+    targets    : (N,) binaire
+    window     : nombre de pas dans la fenetre d entree
+    stride     : decalage entre sequences
+
+    Retour : X (n_seq, window, 54), y (n_seq,)
+    """
+    starts = np.arange(0, len(feats_norm) - window, stride)
+    X = np.stack([feats_norm[i : i + window] for i in starts]).astype(np.float32)
+    y = targets[starts + window - 1].astype(np.int32)
+    return X, y
+
+
+# ─────────────────────────────────────────────────────────────
+# 5. UTILITAIRES API
+# ─────────────────────────────────────────────────────────────
+
+def df_to_records(df: pd.DataFrame) -> List[Dict]:
+    """Convertit un DataFrame en liste JSON-serialisable."""
+    import math
+    records = []
+    for row in df.to_dict(orient="records"):
+        clean = {}
+        for k, v in row.items():
+            if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+                clean[k] = None
+            elif hasattr(v, "item"):
+                clean[k] = v.item()
+            else:
+                clean[k] = v
+        records.append(clean)
+    return records

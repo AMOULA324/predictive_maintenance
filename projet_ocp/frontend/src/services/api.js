@@ -1,72 +1,92 @@
 // ============================================================
-// services/api.js - Fonctions pour appeler le backend FastAPI
+// services/api.js — Appels vers le backend FastAPI
+// BASE : /api  (proxy Vite → http://localhost:8000)
 // ============================================================
 
-const BASE_URL = '/api'  // Le proxy Vite redirige vers http://localhost:8000
+const BASE_URL = '/api'
 
-// ── Upload de fichiers ──────────────────────────────────────
-export async function uploadFiles(files) {
-  const formData = new FormData()
-  for (const file of files) {
-    formData.append('files', file)
+async function _get(path) {
+  const res = await fetch(`${BASE_URL}${path}`)
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Erreur ${res.status}: ${path}`)
   }
-  const res = await fetch(`${BASE_URL}/upload/`, { method: 'POST', body: formData })
-  if (!res.ok) throw new Error(`Erreur upload: ${res.status}`)
   return res.json()
 }
 
-// ── Analyse des défauts ─────────────────────────────────────
+// ── Upload ──────────────────────────────────────────────────
+export async function uploadFile(file) {
+  const formData = new FormData()
+  formData.append('file', file)
+  const res = await fetch(`${BASE_URL}/upload`, { method: 'POST', body: formData })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err.detail || `Erreur upload: ${res.status}`)
+  }
+  return res.json()
+}
+
+export async function getUploadStatus() {
+  return _get('/upload/status')
+}
+
+// ── Capteurs ────────────────────────────────────────────────
+export async function getSensors() {
+  return _get('/sensors')
+}
+
+export async function getSensorsData(maxPoints = 500) {
+  return _get(`/sensors/data?max_points=${maxPoints}`)
+}
+
+export async function getSensorData(col, maxPoints = 500) {
+  return _get(`/sensors/data/${col}?max_points=${maxPoints}`)
+}
+
+// ── Défauts ─────────────────────────────────────────────────
 export async function getDefauts() {
-  const res = await fetch(`${BASE_URL}/defaut/analyze`)
-  if (!res.ok) throw new Error(`Erreur défauts: ${res.status}`)
-  return res.json()
+  return _get('/defauts')
 }
 
-export async function getSensorDetail(sensorName) {
-  const encoded = encodeURIComponent(sensorName)
-  const res = await fetch(`${BASE_URL}/defaut/sensor/${encoded}`)
-  if (!res.ok) throw new Error(`Erreur capteur: ${res.status}`)
-  return res.json()
+export async function getDefautsAnalyse() {
+  return _get('/defauts/analyse')
 }
 
-// ── Prédiction ──────────────────────────────────────────────
-export async function runPrediction() {
-  const res = await fetch(`${BASE_URL}/prediction/run`)
-  if (!res.ok) throw new Error(`Erreur prédiction: ${res.status}`)
-  return res.json()
+export async function getDefautsEpisodes(anomalyLevel = 2) {
+  return _get(`/defauts/episodes?anomaly_level=${anomalyLevel}`)
 }
 
-// ── Santé de l'engin ────────────────────────────────────────
+export async function getDefautCapteur(col) {
+  return _get(`/defauts/capteur/${col}`)
+}
+
+// ── Santé ────────────────────────────────────────────────────
 export async function getEngineHealth() {
-  const res = await fetch(`${BASE_URL}/health/`)
-  if (!res.ok) throw new Error(`Erreur santé: ${res.status}`)
-  return res.json()
+  return _get('/health')
 }
 
-// ── Troubleshooting ─────────────────────────────────────────
-export async function getTroubleshooting(faultType) {
-  const encoded = encodeURIComponent(faultType)
-  const res = await fetch(`${BASE_URL}/sensors/troubleshooting/${encoded}`)
-  if (!res.ok) throw new Error(`Erreur troubleshooting: ${res.status}`)
-  return res.json()
+export async function getHealthCapteurs() {
+  return _get('/health/capteurs')
 }
 
-// ── Codes anomalies ─────────────────────────────────────
-export async function getCodesSummary() {
-  const res = await fetch(`${BASE_URL}/codes/summary`)
-  if (!res.ok) throw new Error(`Erreur codes: ${res.status}`)
-  return res.json()
+export async function getHealthHistorique(fenetreH = 24) {
+  return _get(`/health/historique?fenetre_h=${fenetreH}`)
 }
 
-export async function getCodes(engin, severity = null) {
-  const qs = severity ? `?severity=${severity}&limit=200` : '?limit=200'
-  const res = await fetch(`${BASE_URL}/codes/${engin}${qs}`)
-  if (!res.ok) throw new Error(`Erreur codes: ${res.status}`)
-  return res.json()
+// ── Prédiction ───────────────────────────────────────────────
+export async function runPrediction() {
+  return _get('/prediction')
 }
 
-export async function getCodesTimeline(engin) {
-  const res = await fetch(`${BASE_URL}/codes/${engin}/timeline`)
-  if (!res.ok) throw new Error(`Erreur timeline: ${res.status}`)
-  return res.json()
+export async function getPredictionStatus() {
+  return _get('/prediction/status')
+}
+
+// ── Troubleshooting ──────────────────────────────────────────
+export async function getTroubleshooting(faultKey) {
+  return _get(`/troubleshooting/${encodeURIComponent(faultKey)}`)
+}
+
+export async function getAllTroubleshooting() {
+  return _get('/troubleshooting')
 }

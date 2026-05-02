@@ -1,143 +1,263 @@
 # ============================================================
 # utils/lstm_model.py
-# Chargement et inference du modele LSTM de prediction
-# Architecture : LSTM(400) -> Dropout -> LSTM(300) -> Dropout
-#                -> Dense(840) -> Reshape(168, 5)
-# Entree  : (1, 168, 5)  — 168 pas x 5 capteurs
-# Sortie  : (1, 168, 5)  — prediction 28h future
+# Architecture CNN-LSTM + Focal Loss pour detection de pannes
+# Input  : (batch, WINDOW, 54) sequences
+# Output : (batch, 1) probabilite de panne dans horizon H
 # ============================================================
 
 import numpy as np
-import pandas as pd
-import os
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers, regularizers
+from sklearn.metrics import precision_recall_curve, f1_score
+from typing import Tuple, Optional
 
-try:
-    import tensorflow as tf
-    from tensorflow.keras.models import load_model
-    TF_AVAILABLE = True
-except ImportError:
-    TF_AVAILABLE = False
-    print("Warning: TensorFlow non installe. Mode simulation actif.")
-
-# ── Constantes (coherentes avec train_lstm.py) ───────────────
-WINDOW_SIZE        = 168   # 168 pas x 10 min = 28h d historique
-PREDICTION_HORIZON = 168   # 168 pas x 10 min = 28h de prediction
-N_SENSORS          = 5     # nombre de capteurs
-MODEL_PATH         = "saved_model/lstm_prediction.h5"
-
-# Valeurs aberrantes typiques d un capteur defaillant
-FAULT_VALUES = [-32764, -16383, -32768, 32767, -1]
-FAULT_THRESHOLD = -1000   # toute valeur < -1000 est consideree aberrante
-
-
-def load_trained_model():
-    """Charge le modele LSTM entraine (lstm_prediction.h5)."""
-    if not TF_AVAILABLE:
-        return None
-    if not os.path.exists(MODEL_PATH):
-        print(f"[WARN] Modele introuvable : {MODEL_PATH}")
-        print("       Lancer train_lstm.py pour entrainer le modele.")
-        return None
-    try:
-        model = load_model(MODEL_PATH, compile=False)
-        print(f"[OK] Modele charge : {MODEL_PATH}  "
-              f"(input={model.input_shape}, output={model.output_shape})")
-        return model
-    except Exception as e:
-        print(f"[WARN] Impossible de charger le modele : {e}")
-        return None
+# ─────────────────────────────────────────────────────────────
+# HYPERPARAMETRES PAR DEFAUT
+# ─────────────────────────────────────────────────────────────
+WINDOW_SIZE        = 96     # 96 pas × 2 min = 3h20 de contexte
+N_FEATURES         = 54     # 6 capteurs × 9 features
+HORIZON_STEPS      = 30     # predire panne dans les 30 prochains pas (1h)
+CONV_FILTERS       = 64
+CONV_KERNEL        = 5
+LSTM1_UNITS        = 128
+LSTM2_UNITS        = 64
+DENSE_UNITS        = 32
+DROPOUT_RATE       = 0.3
+L2_REG             = 1e-4
+FOCAL_GAMMA        = 2.0    # focus sur les exemples difficiles
+FOCAL_ALPHA        = 0.75   # poids de la classe positive (pannes rares)
 
 
-def predict_future(model, X_input: np.ndarray,
-                   data_min: np.ndarray, data_range: np.ndarray,
-                   columns: list) -> dict:
+# ─────────────────────────────────────────────────────────────
+# FOCAL LOSS
+# ─────────────────────────────────────────────────────────────
+
+def focal_loss(gamma: float = FOCAL_GAMMA,
+               alpha: float = FOCAL_ALPHA):
     """
-    Lance la prediction sur PREDICTION_HORIZON pas en avant.
+    Focal Loss pour classification binaire desequilibree.
+    FL(p) = -alpha * (1-p)^gamma * log(p)   pour la classe positive
+    FL(p) = -(1-alpha) * p^gamma * log(1-p) pour la classe negative
 
-    Parametres
-    ----------
-    model      : modele Keras charge (ou None -> simulation)
-    X_input    : (1, WINDOW_SIZE, N_SENSORS) normalise [0, 1]
-    data_min   : vecteur min par capteur (pour denormaliser)
-    data_range : vecteur range par capteur (pour denormaliser)
-    columns    : liste des noms de capteurs
-
-    Retour
-    ------
-    dict { capteur: [valeurs_reelles (float)] }  longueur = PREDICTION_HORIZON
+    gamma > 0 : reduit la perte des exemples faciles
+    alpha      : poids de la classe positive
     """
-    use_model = (
-        model is not None
-        and TF_AVAILABLE
-        and X_input.shape == (1, WINDOW_SIZE, N_SENSORS)
+    def loss_fn(y_true, y_pred):
+        y_true = tf.cast(y_true, tf.float32)
+        y_pred = tf.clip_by_value(y_pred, 1e-7, 1.0 - 1e-7)
+
+        # Terme positif et negatif
+        ce_pos = -tf.math.log(y_pred)
+        ce_neg = -tf.math.log(1.0 - y_pred)
+
+        fl_pos = alpha       * tf.pow(1.0 - y_pred, gamma) * ce_pos
+        fl_neg = (1 - alpha) * tf.pow(y_pred,        gamma) * ce_neg
+
+        loss = y_true * fl_pos + (1.0 - y_true) * fl_neg
+        return tf.reduce_mean(loss)
+
+    loss_fn.__name__ = "focal_loss"
+    return loss_fn
+
+
+# ─────────────────────────────────────────────────────────────
+# METRIQUE F2-SCORE (recall x2)
+# ─────────────────────────────────────────────────────────────
+
+class F2Score(keras.metrics.Metric):
+    """
+    F2-score batch-level : donne 2x plus de poids au recall.
+    Formule : F2 = 5 * P * R / (4*P + R)
+    """
+    def __init__(self, threshold: float = 0.5, name="f2_score", **kwargs):
+        super().__init__(name=name, **kwargs)
+        self.threshold  = threshold
+        self.tp = self.add_weight(name="tp", initializer="zeros")
+        self.fp = self.add_weight(name="fp", initializer="zeros")
+        self.fn = self.add_weight(name="fn", initializer="zeros")
+
+    def update_state(self, y_true, y_pred, sample_weight=None):
+        y_true = tf.cast(tf.reshape(y_true, [-1]), tf.float32)
+        y_pred = tf.cast(tf.reshape(y_pred, [-1]) >= self.threshold, tf.float32)
+        self.tp.assign_add(tf.reduce_sum(y_true * y_pred))
+        self.fp.assign_add(tf.reduce_sum((1 - y_true) * y_pred))
+        self.fn.assign_add(tf.reduce_sum(y_true * (1 - y_pred)))
+
+    def result(self):
+        precision = self.tp / (self.tp + self.fp + 1e-7)
+        recall    = self.tp / (self.tp + self.fn + 1e-7)
+        f2        = 5.0 * precision * recall / (4.0 * precision + recall + 1e-7)
+        return f2
+
+    def reset_state(self):
+        self.tp.assign(0.0)
+        self.fp.assign(0.0)
+        self.fn.assign(0.0)
+
+    def get_config(self):
+        cfg = super().get_config()
+        cfg["threshold"] = self.threshold
+        return cfg
+
+
+# ─────────────────────────────────────────────────────────────
+# ARCHITECTURE CNN-LSTM
+# ─────────────────────────────────────────────────────────────
+
+def build_model(window:        int   = WINDOW_SIZE,
+                n_features:    int   = N_FEATURES,
+                conv_filters:  int   = CONV_FILTERS,
+                conv_kernel:   int   = CONV_KERNEL,
+                lstm1_units:   int   = LSTM1_UNITS,
+                lstm2_units:   int   = LSTM2_UNITS,
+                dense_units:   int   = DENSE_UNITS,
+                dropout_rate:  float = DROPOUT_RATE,
+                l2_reg:        float = L2_REG,
+                focal_gamma:   float = FOCAL_GAMMA,
+                focal_alpha:   float = FOCAL_ALPHA,
+                learning_rate: float = 1e-3) -> keras.Model:
+    """
+    Construit et compile le modele CNN-LSTM.
+
+    Architecture :
+      Input (window, n_features)
+        → Conv1D(filters, kernel, relu) + BatchNorm
+        → MaxPool1D(2)
+        → LSTM(lstm1_units, return_sequences=True)
+        → LSTM(lstm2_units)
+        → Dense(dense_units, relu) + Dropout
+        → Dense(1, sigmoid)
+    """
+    reg = regularizers.l2(l2_reg)
+    inp = keras.Input(shape=(window, n_features), name="input_seq")
+
+    # ── Bloc convolutif : extraction de motifs locaux
+    x = layers.Conv1D(conv_filters, conv_kernel,
+                      padding="same", activation="relu",
+                      kernel_regularizer=reg,
+                      name="conv1d")(inp)
+    x = layers.BatchNormalization(name="bn_conv")(x)
+    x = layers.MaxPooling1D(2, name="maxpool")(x)
+    x = layers.Dropout(dropout_rate * 0.5, name="drop_conv")(x)
+
+    # ── Bloc LSTM : capture des dependances temporelles longues
+    x = layers.LSTM(lstm1_units,
+                    return_sequences=True,
+                    kernel_regularizer=reg,
+                    recurrent_dropout=0.0,
+                    name="lstm1")(x)
+    x = layers.BatchNormalization(name="bn_lstm1")(x)
+
+    x = layers.LSTM(lstm2_units,
+                    return_sequences=False,
+                    kernel_regularizer=reg,
+                    name="lstm2")(x)
+    x = layers.BatchNormalization(name="bn_lstm2")(x)
+
+    # ── Tete de classification
+    x = layers.Dense(dense_units, activation="relu",
+                     kernel_regularizer=reg,
+                     name="dense_head")(x)
+    x = layers.Dropout(dropout_rate, name="drop_head")(x)
+    out = layers.Dense(1, activation="sigmoid", name="output")(x)
+
+    model = keras.Model(inputs=inp, outputs=out, name="CNN_LSTM_FaultDetect")
+
+    model.compile(
+        optimizer=keras.optimizers.Adam(learning_rate=learning_rate,
+                                        clipnorm=1.0),
+        loss=focal_loss(gamma=focal_gamma, alpha=focal_alpha),
+        metrics=[
+            keras.metrics.AUC(name="auc"),
+            keras.metrics.Recall(name="recall"),
+            keras.metrics.Precision(name="precision"),
+            F2Score(name="f2"),
+        ],
     )
-
-    if use_model:
-        # Prediction directe : (1, 168, 5)
-        pred_norm = model.predict(X_input, verbose=0)[0]   # (168, 5)
-        pred_norm = np.clip(pred_norm, 0.0, 1.0)
-    else:
-        # Mode simulation : continuation lissee des dernieres valeurs
-        pred_norm = _simulate(X_input[0])   # (168, 5)
-
-    # Denormalisation : valeur_reelle = norm * range + min
-    pred_real = pred_norm * data_range + data_min   # (168, 5)
-
-    import math
-    result = {}
-    for i, col in enumerate(columns):
-        vals = pred_real[:, i].tolist()
-        result[col] = [0.0 if (math.isnan(v) or math.isinf(v)) else round(v, 2)
-                       for v in vals]
-    return result
+    return model
 
 
-def _simulate(last_window: np.ndarray) -> np.ndarray:
+# ─────────────────────────────────────────────────────────────
+# SEUIL OPTIMAL
+# ─────────────────────────────────────────────────────────────
+
+def find_optimal_threshold(y_true: np.ndarray,
+                            y_prob: np.ndarray,
+                            beta:   float = 2.0) -> Tuple[float, float]:
     """
-    Simulation realiste quand le modele n est pas disponible.
-    Continue la tendance des 12 derniers pas avec un petit bruit.
+    Cherche le seuil de decision qui maximise le F-beta score
+    sur la courbe precision-recall.
+
+    beta=2 donne 2x plus de poids au recall (F2-score).
+
+    Retour : (threshold_optimal, f_beta_max)
     """
-    trend   = last_window[-1, :] - last_window[-12, :]  # pente sur 12 pas
-    trend   = trend / 12 * 0.3              # attenuation de la tendance
+    precisions, recalls, thresholds = precision_recall_curve(y_true, y_prob)
 
-    preds = []
-    current = last_window[-1, :].copy()
-    for _ in range(PREDICTION_HORIZON):
-        noise   = np.random.normal(0, 0.005, N_SENSORS)
-        current = current + trend + noise
-        current = np.clip(current, 0.0, 1.0)
-        preds.append(current.copy())
-    return np.array(preds)                  # (168, 5)
+    # Eviter la division par zero
+    f_beta = ((1 + beta**2) * precisions * recalls /
+              (beta**2 * precisions + recalls + 1e-9))
+
+    idx       = np.argmax(f_beta[:-1])   # thresholds a N-1 elements
+    best_thr  = float(thresholds[idx])
+    best_fb   = float(f_beta[idx])
+    return best_thr, best_fb
 
 
-def detect_sensor_faults_raw(df, sensor_col: str) -> dict:
+# ─────────────────────────────────────────────────────────────
+# CALLBACKS STANDARD
+# ─────────────────────────────────────────────────────────────
+
+def get_callbacks(model_path: str,
+                  patience_es:  int = 10,
+                  patience_lr:  int = 5,
+                  min_lr:       float = 1e-6) -> list:
     """
-    Detecte les defauts electroniques d un capteur.
-    Un capteur est defaillant si ses valeurs sont :
-      - egales a des valeurs impossibles (-32764, -16383, etc.)
-      - inferieures a FAULT_THRESHOLD
-      - NaN (capteur debranche)
+    Retourne les callbacks standards pour l'entrainement :
+      - ModelCheckpoint  : sauvegarde du meilleur modele (val_f2)
+      - EarlyStopping    : arret si val_f2 ne s ameliore plus
+      - ReduceLROnPlateau: reduit le LR si stagnation
     """
-    series = pd.to_numeric(df[sensor_col], errors="coerce")
-    total  = len(series)
+    return [
+        keras.callbacks.ModelCheckpoint(
+            filepath=model_path,
+            monitor="val_f2",
+            mode="max",
+            save_best_only=True,
+            verbose=1,
+        ),
+        keras.callbacks.EarlyStopping(
+            monitor="val_f2",
+            mode="max",
+            patience=patience_es,
+            restore_best_weights=True,
+            verbose=1,
+        ),
+        keras.callbacks.ReduceLROnPlateau(
+            monitor="val_f2",
+            mode="max",
+            factor=0.5,
+            patience=patience_lr,
+            min_lr=min_lr,
+            verbose=1,
+        ),
+    ]
 
-    # Valeurs NaN (incluant les valeurs non numeriques converties en NaN)
-    n_nan = int(series.isna().sum())
 
-    # Valeurs aberrantes (valeurs codes + valeurs negatives extremes)
-    mask_fault = series.isin(FAULT_VALUES) | (series < FAULT_THRESHOLD)
-    n_fault    = int(mask_fault.sum())
+# ─────────────────────────────────────────────────────────────
+# CHARGEMENT MODELE
+# ─────────────────────────────────────────────────────────────
 
-    n_total_bad = n_nan + n_fault
-    pct         = round(n_total_bad / max(total, 1) * 100, 2)
-
-    return {
-        "sensor":         sensor_col,
-        "total":          total,
-        "nan_count":      n_nan,
-        "fault_count":    n_fault,
-        "fault_pct":      pct,
-        "is_faulty":      pct > 2.0,   # defaillant si > 2% de valeurs aberrantes
-        "fault_values_detected": [v for v in FAULT_VALUES
-                                  if int((series == v).sum()) > 0],
+def load_model(model_path: str) -> keras.Model:
+    """
+    Charge un modele sauvegarde avec les objets custom
+    (focal_loss, F2Score).
+    """
+    custom_objects = {
+        "loss_fn": focal_loss(),
+        "F2Score": F2Score,
     }
+    return keras.models.load_model(model_path,
+                                   custom_objects=custom_objects,
+                                   compile=False)

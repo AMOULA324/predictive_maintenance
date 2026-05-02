@@ -1,180 +1,112 @@
 import { useState, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid,
-  Tooltip, ReferenceLine, Legend, ResponsiveContainer
+  Tooltip, ReferenceLine, ResponsiveContainer
 } from 'recharts'
 import { runPrediction } from '../services/api'
 
-// ── Tooltip graphique ─────────────────────────────────────────
+// ── Tooltip personnalisé ──────────────────────────────────────
 const CustomTooltip = ({ active, payload, label }) => {
   if (!active || !payload?.length) return null
   return (
     <div style={{ background:'#051008', border:'1px solid rgba(34,197,94,0.2)', borderRadius:8, padding:'8px 14px', fontSize:12 }}>
       <div style={{ color:'rgba(240,255,244,0.5)', marginBottom:5 }}>{label}</div>
       {payload.map((p, i) => (
-        <div key={i} style={{ color: p.color, fontWeight:700 }}>
-          {p.name}: {typeof p.value === 'number' ? p.value.toFixed(2) : p.value}
+        <div key={i} style={{ color:p.color, fontWeight:700 }}>
+          {p.name}: {typeof p.value === 'number' ? p.value.toFixed(3) : p.value}
         </div>
       ))}
     </div>
   )
 }
 
-// ── Badge couleur selon type alerte ──────────────────────────
-function AlertBadge({ type }) {
-  const styles = {
-    max:     { bg:'rgba(239,68,68,0.15)',  border:'rgba(239,68,68,0.4)',  color:'#ef4444', label:'SEUIL MAX' },
-    pre_max: { bg:'rgba(245,158,11,0.15)', border:'rgba(245,158,11,0.4)', color:'#f59e0b', label:'PRE-ALERTE MAX' },
-    min:     { bg:'rgba(239,68,68,0.15)',  border:'rgba(239,68,68,0.4)',  color:'#ef4444', label:'SEUIL MIN' },
-    pre_min: { bg:'rgba(245,158,11,0.15)', border:'rgba(245,158,11,0.4)', color:'#f59e0b', label:'PRE-ALERTE MIN' },
-  }
-  const s = styles[type]
-  if (!s) return null
-  return (
-    <span style={{ background:s.bg, border:`1px solid ${s.border}`, color:s.color,
-                   borderRadius:99, padding:'2px 10px', fontSize:10, fontWeight:800,
-                   letterSpacing:'0.5px' }}>
-      ⚠ {s.label}
-    </span>
-  )
-}
-
-// ── Graphique reel + prediction pour un capteur ───────────────
-function SensorChart({ sensorData, historicalData, bounds }) {
-  const hist = (historicalData || []).slice(-80).map(h => ({
-    date:   String(h.Date || '').slice(0, 13) + 'h',
-    valeur: h[sensorData.sensor] ?? null,
+// ── Graphique probabilité de panne ────────────────────────────
+function ProbaChart({ points, seuil }) {
+  const data = points.map(p => ({
+    date:  String(p.date || '').slice(5, 16),
+    proba: p.proba ?? null,
   }))
-
-  // Sous-echantillonnage : afficher max 200 points sur 2016 (2 semaines)
-  const allDates  = sensorData.prediction_dates  || []
-  const allValues = sensorData.prediction_values || []
-  const step = Math.max(1, Math.floor(allDates.length / 200))
-  const pred = allDates
-    .filter((_, i) => i % step === 0)
-    .map((d, i) => ({
-      date:       String(d).slice(0, 13) + 'h',
-      prediction: allValues[i * step] ?? null,
-    }))
-
-  const combined = [...hist, ...pred]
-
-  const alarmColor   = '#ef4444'
-  const normalColor  = '#f59e0b'
-
-  // Domaine Y fixe sur les valeurs physiques reelles (evite l axe ecrase)
-  const yMin = bounds?.y_min ?? 'auto'
-  const yMax = bounds?.y_max ?? 'auto'
 
   return (
     <ResponsiveContainer width="100%" height={220}>
-      <LineChart data={combined}>
+      <LineChart data={data}>
         <CartesianGrid strokeDasharray="3 3" stroke="rgba(34,197,94,0.06)" />
-        <XAxis
-          dataKey="date"
-          tick={{ fill:'rgba(240,255,244,0.3)', fontSize:9 }}
-          interval={Math.floor(combined.length / 6)}
-          axisLine={false} tickLine={false}
-        />
-        <YAxis
-          tick={{ fill:'rgba(240,255,244,0.3)', fontSize:10 }}
-          axisLine={false} tickLine={false}
-          domain={[yMin, yMax]}
-        />
+        <XAxis dataKey="date" tick={{ fill:'rgba(240,255,244,0.3)', fontSize:9 }}
+          interval={Math.floor(data.length / 8)} axisLine={false} tickLine={false} />
+        <YAxis domain={[0, 1]} tick={{ fill:'rgba(240,255,244,0.3)', fontSize:9 }}
+          axisLine={false} tickLine={false} tickFormatter={v => `${(v*100).toFixed(0)}%`} />
         <Tooltip content={<CustomTooltip />} />
-        <Legend wrapperStyle={{ fontSize:11, color:'rgba(240,255,244,0.5)' }} />
-
-        {/* Seuil alarme */}
-        {sensorData.threshold_alarm != null && (
-          <ReferenceLine y={sensorData.threshold_alarm} stroke={alarmColor}
-            strokeDasharray="5 3" strokeOpacity={0.7}
-            label={{ value:`Alarme ${sensorData.threshold_alarm}`, position:'right', fontSize:9, fill:alarmColor }} />
-        )}
-        {/* Seuil normal max */}
-        {sensorData.threshold_max_normal != null && sensorData.alarm_dir === 'max' && (
-          <ReferenceLine y={sensorData.threshold_max_normal} stroke={normalColor}
-            strokeDasharray="3 3" strokeOpacity={0.5}
-            label={{ value:`Normal max ${sensorData.threshold_max_normal}`, position:'right', fontSize:9, fill:normalColor }} />
-        )}
-        {/* Seuil normal min */}
-        {sensorData.threshold_min_normal != null && sensorData.alarm_dir === 'min' && (
-          <ReferenceLine y={sensorData.threshold_min_normal} stroke={normalColor}
-            strokeDasharray="3 3" strokeOpacity={0.5}
-            label={{ value:`Normal min ${sensorData.threshold_min_normal}`, position:'right', fontSize:9, fill:normalColor }} />
-        )}
-
-        <Line type="monotone" dataKey="valeur"     stroke="#22c55e" dot={false} strokeWidth={2} name="Valeur réelle"  connectNulls />
-        <Line type="monotone" dataKey="prediction" stroke="#f5a623" dot={false} strokeWidth={2} name="Prédiction 28h" strokeDasharray="6 3" connectNulls />
+        <ReferenceLine y={seuil} stroke="#f59e0b" strokeDasharray="5 3"
+          label={{ value:`Seuil ${(seuil*100).toFixed(0)}%`, position:'right', fontSize:9, fill:'#f59e0b' }} />
+        <Line type="monotone" dataKey="proba" stroke="#ef4444" dot={false}
+          strokeWidth={2} name="Probabilité panne" connectNulls />
       </LineChart>
     </ResponsiveContainer>
   )
 }
 
-// ── Accordeon capteur ─────────────────────────────────────────
-function SensorAccordion({ sensorData, historicalData, bounds, defaultOpen }) {
-  const [open, setOpen] = useState(defaultOpen)
-  const cfg = sensorData
+// ── Graphique capteur ─────────────────────────────────────────
+function SensorChart({ col, points, bounds }) {
+  const cfg = bounds?.[col]
+  const data = points.map(p => ({
+    date:  String(p.date || '').slice(5, 16),
+    value: p[col] ?? null,
+  }))
+
+  const alarmColor  = '#ef4444'
+  const normalColor = '#f59e0b'
 
   return (
-    <div className="accordion" style={{ borderColor: open ? 'rgba(34,197,94,0.25)' : undefined, marginBottom:8 }}>
-      <div className="accordion-header" onClick={() => setOpen(o => !o)}
-           style={{ borderColor: open ? 'rgba(34,197,94,0.25)' : undefined }}>
-        <div style={{ display:'flex', alignItems:'center', gap:12 }}>
-          <div style={{ width:4, height:26, background: open ? '#22c55e' : 'rgba(34,197,94,0.3)',
-                        borderRadius:99, transition:'background 0.2s' }} />
-          <span style={{ fontFamily:'Barlow Condensed,sans-serif', fontSize:18, fontWeight:800, color:'#f0fff4' }}>
-            {cfg.label || cfg.sensor}
-          </span>
-          {cfg.unit && <span style={{ fontSize:12, color:'rgba(240,255,244,0.4)' }}>({cfg.unit})</span>}
-          {cfg.alert_type && <AlertBadge type={cfg.alert_type} />}
-        </div>
-        <div style={{ display:'flex', alignItems:'center', gap:12 }}>
-          {cfg.stats && (
-            <span style={{ fontSize:12, color:'rgba(240,255,244,0.4)' }}>
-              min {cfg.stats.min} | moy {cfg.stats.avg} | max {cfg.stats.max}
-            </span>
-          )}
-          <span style={{ color: open ? '#22c55e' : 'rgba(240,255,244,0.4)', fontSize:20,
-                         transform: open ? 'rotate(180deg)' : 'none', display:'inline-block', transition:'all 0.2s' }}>▲</span>
-        </div>
-      </div>
-      {open && (
-        <div className="accordion-body" style={{ paddingTop:16 }}>
-          <SensorChart sensorData={sensorData} historicalData={historicalData} bounds={bounds} />
-        </div>
-      )}
-    </div>
+    <ResponsiveContainer width="100%" height={180}>
+      <LineChart data={data}>
+        <CartesianGrid strokeDasharray="3 3" stroke="rgba(34,197,94,0.06)" />
+        <XAxis dataKey="date" tick={{ fill:'rgba(240,255,244,0.25)', fontSize:9 }}
+          interval={Math.floor(data.length / 6)} axisLine={false} tickLine={false} />
+        <YAxis tick={{ fill:'rgba(240,255,244,0.25)', fontSize:9 }}
+          axisLine={false} tickLine={false} />
+        <Tooltip content={<CustomTooltip />} />
+        {cfg?.alarm && (
+          <ReferenceLine y={cfg.alarm} stroke={alarmColor} strokeDasharray="5 3" strokeOpacity={0.7}
+            label={{ value:`Alarme ${cfg.alarm}`, position:'right', fontSize:9, fill:alarmColor }} />
+        )}
+        {cfg?.max_normal && cfg?.alarm_dir === 'max' && (
+          <ReferenceLine y={cfg.max_normal} stroke={normalColor} strokeDasharray="3 3" strokeOpacity={0.5}
+            label={{ value:`Normal max`, position:'right', fontSize:9, fill:normalColor }} />
+        )}
+        {cfg?.min_normal && cfg?.alarm_dir === 'min' && (
+          <ReferenceLine y={cfg.min_normal} stroke={normalColor} strokeDasharray="3 3" strokeOpacity={0.5}
+            label={{ value:`Normal min`, position:'right', fontSize:9, fill:normalColor }} />
+        )}
+        <Line type="monotone" dataKey="value" stroke="#22c55e" dot={false}
+          strokeWidth={1.5} name={cfg?.label || col} connectNulls />
+      </LineChart>
+    </ResponsiveContainer>
   )
 }
 
-// ── Carte alerte (3 categories) ───────────────────────────────
-function AlertCard({ icon, title, color, items, emptyMsg, renderItem }) {
-  return (
-    <div style={{ background:'#0d1117', border:`1px solid ${color}33`,
-                  borderRadius:12, padding:20, marginBottom:20 }}>
-      <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:16 }}>
-        <span style={{ fontSize:22 }}>{icon}</span>
-        <span style={{ fontFamily:'Barlow Condensed,sans-serif', fontSize:20,
-                       fontWeight:800, color }}>
-          {title}
-        </span>
-        <span style={{ marginLeft:'auto', background:`${color}22`, border:`1px solid ${color}55`,
-                       borderRadius:99, padding:'2px 12px', fontSize:13, fontWeight:700, color }}>
-          {items.length}
-        </span>
-      </div>
+// ── Accordéon capteur ─────────────────────────────────────────
+function SensorAccordion({ col, points, bounds, defaultOpen }) {
+  const [open, setOpen] = useState(defaultOpen)
+  const cfg = bounds?.[col]
 
-      {items.length === 0
-        ? <div style={{ color:'rgba(240,255,244,0.3)', fontSize:13, padding:'8px 0' }}>{emptyMsg}</div>
-        : items.map((item, i) => (
-            <div key={i} style={{ background:'#161b22', borderRadius:8, padding:'12px 16px',
-                                  marginBottom:8, display:'flex', flexWrap:'wrap',
-                                  alignItems:'center', gap:10 }}>
-              {renderItem(item)}
-            </div>
-          ))
-      }
+  return (
+    <div className="accordion" style={{ borderColor: open ? 'rgba(34,197,94,0.25)' : undefined, marginBottom:8 }}>
+      <div className="accordion-header" onClick={() => setOpen(o => !o)}>
+        <div style={{ display:'flex', alignItems:'center', gap:12 }}>
+          <div style={{ width:4, height:26, background: open ? '#22c55e' : 'rgba(34,197,94,0.3)', borderRadius:99, transition:'background 0.2s' }} />
+          <span style={{ fontFamily:'Barlow Condensed,sans-serif', fontSize:18, fontWeight:800, color:'#f0fff4' }}>
+            {cfg?.label || col}
+          </span>
+          {cfg?.unit && <span style={{ fontSize:12, color:'rgba(240,255,244,0.4)' }}>({cfg.unit})</span>}
+        </div>
+        <span style={{ color: open ? '#22c55e' : 'rgba(240,255,244,0.4)', fontSize:20,
+                       transform: open ? 'rotate(180deg)' : 'none', display:'inline-block', transition:'all 0.2s' }}>▲</span>
+      </div>
+      {open && (
+        <div className="accordion-body" style={{ paddingTop:16 }}>
+          <SensorChart col={col} points={points} bounds={bounds} />
+        </div>
+      )}
     </div>
   )
 }
@@ -182,61 +114,94 @@ function AlertCard({ icon, title, color, items, emptyMsg, renderItem }) {
 // ─────────────────────────────────────────────────────────────
 // PAGE PRINCIPALE
 // ─────────────────────────────────────────────────────────────
+const SENSOR_COLS = ['Regime_moteur','Pression_huile','Temp_refroid','Regime_conv','Temp_conv','Temp_huile_dir']
+
 export default function PredictionPage() {
-  const navigate = useNavigate()
   const [data,    setData]    = useState(null)
   const [loading, setLoading] = useState(true)
-  const [tab,     setTab]     = useState('sensors')  // 'sensors' | 'alerts'
+  const [error,   setError]   = useState(null)
+  const [tab,     setTab]     = useState('proba')   // 'proba' | 'sensors'
 
   useEffect(() => {
     runPrediction()
       .then(r => setData(r))
-      .catch(() => setData({ sensor_predictions:[], exceeds_max:[], exceeds_min:[], faulty_sensors:[], alert_counts:{ total:0 }, mode:'error' }))
+      .catch(err => setError(err.message))
       .finally(() => setLoading(false))
   }, [])
 
   if (loading) return (
-    <div style={{ display:'flex', flexDirection:'column', alignItems:'center',
-                  justifyContent:'center', minHeight:'60vh', gap:16 }}>
+    <div style={{ display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', minHeight:'60vh', gap:16 }}>
       <div className="spinner" />
-      <span style={{ fontSize:14, color:'var(--text-secondary)' }}>
-        Calcul de la prédiction LSTM en cours...
-      </span>
+      <span style={{ fontSize:14, color:'var(--text-secondary)' }}>Calcul de la prédiction LSTM en cours...</span>
     </div>
   )
 
-  const counts   = data?.alert_counts || {}
-  const modeIsLstm = data?.mode === 'lstm'
+  if (error) return (
+    <div className="page" style={{ textAlign:'center' }}>
+      <div style={{ fontSize:32, marginBottom:12 }}>⚠</div>
+      <div style={{ color:'#fca5a5', marginBottom:8, fontWeight:600 }}>Erreur de prédiction</div>
+      <div style={{ color:'var(--text-secondary)', fontSize:13, marginBottom:20 }}>{error}</div>
+      <a href="/fichiers" className="btn btn-primary">Uploader un fichier →</a>
+    </div>
+  )
+
+  const points  = data?.points || []
+  const stats   = data?.statistiques || {}
+  const seuil   = data?.seuil_decision ?? 0.5
+  const alerte  = data?.alerte_active
+  const proba   = data?.proba_recente ?? 0
+  const info    = data?.model_info || {}
+
+  const alertColor  = alerte ? '#ef4444' : '#22c55e'
+  const alertBg     = alerte ? 'rgba(239,68,68,0.1)' : 'rgba(34,197,94,0.1)'
+  const alertBorder = alerte ? 'rgba(239,68,68,0.3)' : 'rgba(34,197,94,0.3)'
 
   return (
     <div className="page">
 
-      {/* ── Header ────────────────────────────────────────── */}
-      <div style={{ display:'flex', alignItems:'flex-start', justifyContent:'space-between', marginBottom:28 }}>
+      {/* ── Header ─────────────────────────────────────────── */}
+      <div style={{ display:'flex', alignItems:'flex-start', justifyContent:'space-between', marginBottom:20 }}>
         <div>
-          <h1 className="page-title">Prédiction des Pannes</h1>
+          <h1 className="page-title">Prédiction des Pannes — LSTM</h1>
           <p className="page-subtitle">
-            LSTM — 28h d'historique → 2 semaines de prédiction (2016 pas × 10 min)
+            Fenêtre : {info.window_size} pas ({Math.round(info.window_size*2/60*10)/10}h) →
+            Horizon : {info.horizon_steps} pas ({Math.round(info.horizon_steps*2)} min)
           </p>
         </div>
-        <div style={{ background: modeIsLstm ? 'rgba(34,197,94,0.12)' : 'rgba(245,166,35,0.12)',
-                      border:`1px solid ${modeIsLstm ? 'rgba(34,197,94,0.3)' : 'rgba(245,166,35,0.3)'}`,
-                      borderRadius:99, padding:'8px 18px', display:'flex', alignItems:'center', gap:7 }}>
-          <span style={{ width:8, height:8, borderRadius:'50%',
-                         background: modeIsLstm ? '#22c55e' : '#f5a623', display:'inline-block' }} />
-          <span style={{ fontSize:13, fontWeight:700, color: modeIsLstm ? '#22c55e' : '#f5a623' }}>
-            {modeIsLstm ? 'Modèle LSTM entraîné' : 'Mode simulation'}
-          </span>
+        <div style={{ background:'rgba(34,197,94,0.08)', border:'1px solid rgba(34,197,94,0.25)', borderRadius:99, padding:'8px 18px', fontSize:13, fontWeight:700, color:'#22c55e' }}>
+          AUC {info.test_auc ? (info.test_auc*100).toFixed(1) : '--'}%
         </div>
       </div>
 
-      {/* ── Stats rapides ─────────────────────────────────── */}
+      {/* ── Bannière alerte ────────────────────────────────── */}
+      <div style={{ background:alertBg, border:`1px solid ${alertBorder}`, borderRadius:14, padding:'20px 28px', marginBottom:24, display:'flex', alignItems:'center', gap:20 }}>
+        <div style={{ fontFamily:'Barlow Condensed,sans-serif', fontSize:52, fontWeight:900, color:alertColor, lineHeight:1 }}>
+          {(proba * 100).toFixed(1)}%
+        </div>
+        <div>
+          <div style={{ fontFamily:'Barlow Condensed,sans-serif', fontSize:22, fontWeight:900, color:alertColor }}>
+            {alerte ? 'PANNE PROBABLE' : 'SITUATION NORMALE'}
+          </div>
+          <div style={{ fontSize:13, color:'rgba(240,255,244,0.55)', marginTop:4 }}>
+            Probabilité de panne dans les {data?.horizon_min} prochaines minutes
+            {alerte ? ' — Intervention recommandée' : ' — Aucune action requise'}
+          </div>
+        </div>
+        <div style={{ marginLeft:'auto', textAlign:'right' }}>
+          <div style={{ fontSize:11, color:'var(--text-muted)' }}>Seuil de décision</div>
+          <div style={{ fontFamily:'Barlow Condensed,sans-serif', fontSize:24, fontWeight:900, color:'#f59e0b' }}>
+            {(seuil * 100).toFixed(0)}%
+          </div>
+        </div>
+      </div>
+
+      {/* ── Stats ─────────────────────────────────────────── */}
       <div style={{ display:'grid', gridTemplateColumns:'repeat(4,1fr)', gap:14, marginBottom:28 }}>
         {[
-          { label:'Capteurs analysés',    value: data?.sensor_predictions?.length || 0, color:'#3b82f6' },
-          { label:'Dépassements seuil MAX', value: counts.exceeds_max || 0,  color: counts.exceeds_max ? '#ef4444' : '#22c55e' },
-          { label:'Dépassements seuil MIN', value: counts.exceeds_min || 0,  color: counts.exceeds_min ? '#ef4444' : '#22c55e' },
-          { label:'Capteurs défaillants',  value: counts.faulty_sensors || 0, color: counts.faulty_sensors ? '#f59e0b' : '#22c55e' },
+          { label:'Probabilité max',   value: `${((stats.proba_max||0)*100).toFixed(1)}%`, color: stats.proba_max >= seuil ? '#ef4444' : '#22c55e' },
+          { label:'Probabilité moy.',  value: `${((stats.proba_mean||0)*100).toFixed(1)}%`, color:'rgba(240,255,244,0.7)' },
+          { label:'Points en alerte',  value: stats.nb_alertes?.toLocaleString() || 0, color: stats.nb_alertes > 0 ? '#f59e0b' : '#22c55e' },
+          { label:'% temps en alerte', value: `${stats.pct_alertes?.toFixed(1) || 0}%`, color: stats.pct_alertes > 5 ? '#ef4444' : '#22c55e' },
         ].map(({ label, value, color }) => (
           <div key={label} className="stat-card">
             <div className="stat-value" style={{ color }}>{value}</div>
@@ -248,12 +213,12 @@ export default function PredictionPage() {
       {/* ── Onglets ───────────────────────────────────────── */}
       <div style={{ display:'flex', gap:4, marginBottom:24, borderBottom:'1px solid rgba(34,197,94,0.1)' }}>
         {[
-          { key:'sensors', label:'Graphiques capteurs' },
-          { key:'alerts',  label:`Alertes (${counts.total || 0})` },
+          { key:'proba',   label:'Probabilité de panne' },
+          { key:'sensors', label:'Capteurs' },
         ].map(({ key, label }) => (
           <button key={key} onClick={() => setTab(key)}
-            style={{ background:'none', border:'none', cursor:'pointer',
-                     padding:'10px 20px', fontSize:14, fontWeight:700,
+            style={{ background:'none', border:'none', cursor:'pointer', padding:'10px 20px',
+                     fontSize:14, fontWeight:700,
                      color: tab === key ? '#22c55e' : 'rgba(240,255,244,0.4)',
                      borderBottom: tab === key ? '2px solid #22c55e' : '2px solid transparent',
                      transition:'all 0.2s' }}>
@@ -262,137 +227,43 @@ export default function PredictionPage() {
         ))}
       </div>
 
-      {/* ── Onglet 1 : Graphiques par capteur ─────────────── */}
-      {tab === 'sensors' && (
-        !data?.sensor_predictions?.length
-          ? <div style={{ textAlign:'center', padding:'60px 0', color:'var(--text-muted)' }}>
-              <div style={{ fontSize:32, marginBottom:12 }}>📁</div>
-              <div style={{ marginBottom:16, fontSize:14 }}>Aucune donnée disponible</div>
-              <button onClick={() => navigate('/files')} className="btn btn-primary">
-                Uploader des fichiers →
-              </button>
-            </div>
-          : data.sensor_predictions.map((s, i) => (
-              <SensorAccordion
-                key={s.sensor}
-                sensorData={s}
-                historicalData={data.historical_data}
-                bounds={data.sensor_bounds?.[s.sensor]}
-                defaultOpen={i === 0}
-              />
-            ))
+      {/* ── Onglet 1 : Courbe probabilité ─────────────────── */}
+      {tab === 'proba' && (
+        <div className="card" style={{ padding:24 }}>
+          <div style={{ fontSize:13, fontWeight:700, color:'rgba(240,255,244,0.6)', marginBottom:16 }}>
+            Probabilité de panne dans les {data?.horizon_min} prochaines minutes
+          </div>
+          {points.length > 0
+            ? <ProbaChart points={points} seuil={seuil} />
+            : <div style={{ textAlign:'center', padding:'40px 0', color:'var(--text-muted)' }}>Aucune donnée</div>
+          }
+          <div style={{ marginTop:16, display:'flex', gap:20, fontSize:12, color:'var(--text-muted)' }}>
+            <span style={{ display:'flex', alignItems:'center', gap:6 }}>
+              <div style={{ width:24, height:2, background:'#ef4444' }} /> Probabilité panne
+            </span>
+            <span style={{ display:'flex', alignItems:'center', gap:6 }}>
+              <div style={{ width:24, height:2, background:'#f59e0b', borderTop:'2px dashed #f59e0b' }} /> Seuil décision
+            </span>
+          </div>
+        </div>
       )}
 
-      {/* ── Onglet 2 : 3 catégories d'alertes ─────────────── */}
-      {tab === 'alerts' && (
-        <div>
-          {/* Catégorie 1 : Dépassement seuil MAX */}
-          <AlertCard
-            icon="🔴"
-            title="Capteurs dépassant le seuil MAXIMUM"
-            color="#ef4444"
-            items={data?.exceeds_max || []}
-            emptyMsg="Aucun capteur ne dépasse le seuil maximum sur les 28h prédites."
-            renderItem={item => (
-              <>
-                <span style={{ fontWeight:700, color:'#f0fff4', fontSize:15, minWidth:200 }}>
-                  {item.label}
-                </span>
-                <span style={{ fontSize:13, color:'#ef4444', fontWeight:700 }}>
-                  Pic prédit : {item.peak_value} {item.unit}
-                </span>
-                <span style={{ fontSize:12, color:'rgba(240,255,244,0.5)' }}>
-                  Seuil alarme : {item.alarm} {item.unit}
-                </span>
-                <span style={{ fontSize:12, color:'rgba(240,255,244,0.5)' }}>
-                  {item.pct_above}% du temps en dépassement
-                </span>
-                {item.pre_alert && (
-                  <span style={{ fontSize:11, color:'#f59e0b', background:'rgba(245,158,11,0.1)',
-                                 border:'1px solid rgba(245,158,11,0.3)', borderRadius:99,
-                                 padding:'2px 8px' }}>Pré-alerte</span>
-                )}
-                <button
-                  onClick={() => navigate(`/troubleshooting/${item.fault_type?.replace(/ /g, '-')}`)}
-                  style={{ marginLeft:'auto', fontSize:12, color:'#f5a623', background:'none',
-                           border:'none', cursor:'pointer', textDecoration:'underline' }}>
-                  Voir causes →
-                </button>
-              </>
-            )}
+      {/* ── Onglet 2 : Capteurs ───────────────────────────── */}
+      {tab === 'sensors' && points.length > 0 && (
+        SENSOR_COLS.map((col, i) => (
+          <SensorAccordion
+            key={col}
+            col={col}
+            points={points}
+            bounds={data?.sensor_bounds}
+            defaultOpen={i === 0}
           />
-
-          {/* Catégorie 2 : Dépassement seuil MIN */}
-          <AlertCard
-            icon="🟠"
-            title="Capteurs dépassant le seuil MINIMUM"
-            color="#f59e0b"
-            items={data?.exceeds_min || []}
-            emptyMsg="Aucun capteur ne descend sous le seuil minimum sur les 28h prédites."
-            renderItem={item => (
-              <>
-                <span style={{ fontWeight:700, color:'#f0fff4', fontSize:15, minWidth:200 }}>
-                  {item.label}
-                </span>
-                <span style={{ fontSize:13, color:'#f59e0b', fontWeight:700 }}>
-                  Creux prédit : {item.trough_value} {item.unit}
-                </span>
-                <span style={{ fontSize:12, color:'rgba(240,255,244,0.5)' }}>
-                  Seuil alarme : {item.alarm} {item.unit}
-                </span>
-                <span style={{ fontSize:12, color:'rgba(240,255,244,0.5)' }}>
-                  {item.pct_below}% du temps en dépassement
-                </span>
-                {item.pre_alert && (
-                  <span style={{ fontSize:11, color:'#f59e0b', background:'rgba(245,158,11,0.1)',
-                                 border:'1px solid rgba(245,158,11,0.3)', borderRadius:99,
-                                 padding:'2px 8px' }}>Pré-alerte</span>
-                )}
-                <button
-                  onClick={() => navigate(`/troubleshooting/${item.fault_type?.replace(/ /g, '-')}`)}
-                  style={{ marginLeft:'auto', fontSize:12, color:'#f5a623', background:'none',
-                           border:'none', cursor:'pointer', textDecoration:'underline' }}>
-                  Voir causes →
-                </button>
-              </>
-            )}
-          />
-
-          {/* Catégorie 3 : Défauts électroniques capteurs */}
-          <AlertCard
-            icon="⚫"
-            title="Capteurs présentant des défauts"
-            color="#6b7280"
-            items={data?.faulty_sensors || []}
-            emptyMsg="Aucun capteur défaillant détecté — toutes les données sont valides."
-            renderItem={item => (
-              <>
-                <span style={{ fontWeight:700, color:'#f0fff4', fontSize:15, minWidth:200 }}>
-                  {item.label}
-                </span>
-                <span style={{ fontSize:13, color:'#6b7280', fontWeight:700 }}>
-                  {item.fault_pct}% de données aberrantes
-                </span>
-                {item.nan_count > 0 && (
-                  <span style={{ fontSize:12, color:'rgba(240,255,244,0.5)' }}>
-                    {item.nan_count} valeurs manquantes (NaN)
-                  </span>
-                )}
-                {item.fault_count > 0 && (
-                  <span style={{ fontSize:12, color:'rgba(240,255,244,0.5)' }}>
-                    {item.fault_count} valeurs impossibles
-                  </span>
-                )}
-                {item.fault_values?.length > 0 && (
-                  <span style={{ fontSize:11, color:'#6b7280', fontFamily:'monospace',
-                                 background:'rgba(107,114,128,0.1)', padding:'2px 8px',
-                                 borderRadius:4 }}>
-                    Codes : {item.fault_values.join(', ')}
-                  </span>
-                )}
-              </>
-            )}
-          />
+        ))
+      )}
+      {tab === 'sensors' && points.length === 0 && (
+        <div style={{ textAlign:'center', padding:'60px 0', color:'var(--text-muted)' }}>
+          <div style={{ fontSize:32, marginBottom:12 }}>📁</div>
+          <div>Aucune donnée disponible — uploadez un fichier d'abord.</div>
         </div>
       )}
 

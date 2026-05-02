@@ -1,155 +1,326 @@
 # ============================================================
 # routers/defaut.py
-# Détection des dépassements de seuils et défauts capteurs
+# Analyse des defauts sur les donnees historiques reelles
+#
+# GET /api/defauts              → resume global (nb pannes, durees)
+# GET /api/defauts/episodes     → liste des episodes de panne
+# GET /api/defauts/capteur/{col}→ statistiques par capteur
 # ============================================================
 
 import os
-import glob
-from fastapi import APIRouter, HTTPException
-from typing import List, Dict, Any
+import math
+from datetime import datetime, timedelta
+from typing import List, Dict
 
-from utils.data_processing import load_excel_file, detect_sensor_faults, df_to_json_records
-from utils.thresholds import SENSORS_CONFIG
+import numpy as np
+import pandas as pd
+from fastapi import APIRouter, HTTPException, Query
+
+from utils.data_processing import (load_data, clean_data, label_points,
+                                    clean_episodes)
+from utils.thresholds import (SENSORS_CONFIG, FEATURE_COLS, LABEL_NAMES,
+                               LABEL_COLORS)
 
 router = APIRouter()
-UPLOAD_DIR = "uploaded_files"
+CURRENT_FILE = "uploads/current_data.xlsx"
+
+FREQ_MIN = 2   # 2 minutes entre chaque point
 
 
-def analyze_thresholds(df, sensor_name: str, config: Dict) -> Dict[str, Any]:
-    """
-    Analyse un capteur et détecte les dépassements de seuil Min/Max.
-    Calcule le % de dépassement.
-    """
-    if sensor_name not in df.columns:
-        return None
-
-    col = df[sensor_name].dropna()
-    total = len(col)
-    if total == 0:
-        return None
-
-    # Dépassements au-dessus du seuil MAX
-    over_max = (col > config["max"]).sum()
-    # Dépassements en-dessous du seuil MIN
-    under_min = (col < config["min"]).sum()
-
-    pct_max = round((over_max / total) * 100, 2)
-    pct_min = round((under_min / total) * 100, 2)
-
-    return {
-        "sensor": sensor_name,
-        "unit": config["unit"],
-        "criticality": config["criticality"],
-        "threshold_min": config["min"],
-        "threshold_max": config["max"],
-        "current_value": round(float(col.iloc[-1]), 2),  # Dernière valeur
-        "mean_value": round(float(col.mean()), 2),
-        "over_max_count": int(over_max),
-        "over_max_pct": pct_max,
-        "under_min_count": int(under_min),
-        "under_min_pct": pct_min,
-        "exceeds_max": pct_max > 0,
-        "exceeds_min": pct_min > 0,
-    }
-
-
-@router.get("/analyze")
-def analyze_defauts():
-    """
-    Analyse tous les fichiers uploadés et retourne :
-    - Les capteurs dépassant le seuil MAX
-    - Les capteurs dépassant le seuil MIN
-    - Les capteurs présentant des défauts (données manquantes)
-    """
-    # Récupération de tous les fichiers Excel uploadés
-    files = glob.glob(os.path.join(UPLOAD_DIR, "*.xlsx")) + \
-            glob.glob(os.path.join(UPLOAD_DIR, "*.xls"))
-
-    if not files:
-        return {
-            "exceeds_max": [],
-            "exceeds_min": [],
-            "faulty_sensors": [],
-            "message": "Aucun fichier uploadé. Veuillez d'abord uploader des fichiers."
-        }
-
-    # Fusion de tous les fichiers
-    import pandas as pd
-    all_dfs = []
-    for f in files:
-        try:
-            df = load_excel_file(f)
-            all_dfs.append(df)
-        except Exception:
-            continue
-
-    if not all_dfs:
-        raise HTTPException(status_code=400, detail="Impossible de lire les fichiers.")
-
-    merged_df = pd.concat(all_dfs, ignore_index=True).sort_values("Date")
-
-    # Analyse de chaque capteur
-    exceeds_max = []
-    exceeds_min = []
-    faulty_sensors = []
-
-    for sensor_name, config in SENSORS_CONFIG.items():
-        # Dépassements de seuil
-        result = analyze_thresholds(merged_df, sensor_name, config)
-        if result:
-            if result["exceeds_max"]:
-                exceeds_max.append(result)
-            if result["exceeds_min"]:
-                exceeds_min.append(result)
-
-        # Défauts capteur (données manquantes)
-        if sensor_name in merged_df.columns:
-            fault = detect_sensor_faults(merged_df, sensor_name)
-            if fault["is_faulty"]:
-                faulty_sensors.append(fault)
-
-    return {
-        "exceeds_max": exceeds_max,
-        "exceeds_min": exceeds_min,
-        "faulty_sensors": faulty_sensors,
-        "files_analyzed": len(all_dfs),
-        "total_records": len(merged_df),
-    }
-
-
-@router.get("/sensor/{sensor_name}")
-def get_sensor_detail(sensor_name: str, limit: int = 500):
-    """
-    Retourne les données historiques d'un capteur avec ses seuils.
-    Utilisé pour afficher le graphique de détail.
-    """
-    files = glob.glob(os.path.join(UPLOAD_DIR, "*.xlsx")) + \
-            glob.glob(os.path.join(UPLOAD_DIR, "*.xls"))
-
-    if not files:
-        raise HTTPException(status_code=404, detail="Aucun fichier disponible")
-
-    import pandas as pd
-    all_dfs = [load_excel_file(f) for f in files if os.path.exists(f)]
-    df = pd.concat(all_dfs, ignore_index=True).sort_values("Date")
-
-    # Décodage du nom du capteur (les / dans l'URL sont encodés)
-    sensor_name = sensor_name.replace("%20", " ")
-
-    if sensor_name not in df.columns:
-        available = [c for c in df.columns if c != "Date"]
+def _load() -> pd.DataFrame:
+    if not os.path.isfile(CURRENT_FILE):
         raise HTTPException(
             status_code=404,
-            detail=f"Capteur '{sensor_name}' non trouvé. Disponibles: {available}"
+            detail="Aucun fichier de donnees charge.",
         )
+    return clean_data(load_data(CURRENT_FILE))
 
-    config = SENSORS_CONFIG.get(sensor_name, {})
-    subset = df[["Date", sensor_name]].tail(limit)
+
+def _safe(v):
+    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+        return None
+    if hasattr(v, "item"):
+        return v.item()
+    return v
+
+
+# ─────────────────────────────────────────────────────────────
+# RESUME GLOBAL
+# ─────────────────────────────────────────────────────────────
+
+@router.get("/defauts")
+def defauts_summary():
+    """
+    Resume global des defauts detectes :
+      - repartition des labels (Normal / Pre-alerte / Anomalie / Critique)
+      - nombre et duree totale des episodes de panne
+      - capteur le plus critique
+    """
+    df     = _load()
+    labels = label_points(df)
+    binary = clean_episodes(labels, anomaly_level=2)
+
+    total  = len(labels)
+    dist   = {
+        LABEL_NAMES[k]: int((labels == k).sum())
+        for k in sorted(LABEL_NAMES.keys())
+    }
+    pct    = {k: round(100 * v / total, 2) for k, v in dist.items()}
+
+    # Episodes de panne
+    episodes = _extract_episodes(binary, df["Date"].values)
+    duree_totale_min = sum(ep["duree_min"] for ep in episodes)
+
+    # Capteur le plus souvent en alarme
+    alarm_counts = {}
+    for col, cfg in SENSORS_CONFIG.items():
+        if col not in df.columns:
+            continue
+        vals = df[col].values
+        al   = cfg["alarm"]
+        if cfg["alarm_dir"] == "max":
+            alarm_counts[col] = int((vals >= al).sum())
+        else:
+            alarm_counts[col] = int((vals <= al).sum())
+    top_capteur = max(alarm_counts, key=alarm_counts.get) if alarm_counts else None
 
     return {
-        "sensor": sensor_name,
-        "unit": config.get("unit", ""),
-        "threshold_min": config.get("min"),
-        "threshold_max": config.get("max"),
-        "data": df_to_json_records(subset),
+        "nb_points":          total,
+        "date_debut":         str(df["Date"].min()),
+        "date_fin":           str(df["Date"].max()),
+        "distribution_labels": dist,
+        "pourcentages":       pct,
+        "nb_episodes_panne":  len(episodes),
+        "duree_totale_panne_min": duree_totale_min,
+        "capteur_plus_critique": top_capteur,
+        "alarmes_par_capteur": alarm_counts,
     }
+
+
+# ─────────────────────────────────────────────────────────────
+# ANALYSE AGREGEE (compatibilite frontend)
+# ─────────────────────────────────────────────────────────────
+
+@router.get("/defauts/analyse")
+def defauts_analyse():
+    """
+    Retourne l analyse agregee par capteur :
+      exceeds_max   : capteurs depassant leur seuil d alarme MAX
+      exceeds_min   : capteurs depassant leur seuil d alarme MIN
+      faulty_sensors: capteurs avec donnees aberrantes (codes defaillants)
+    """
+    df  = _load()
+    n   = len(df)
+
+    exceeds_max    = []
+    exceeds_min    = []
+    faulty_sensors = []
+
+    for col, cfg in SENSORS_CONFIG.items():
+        if col not in df.columns:
+            continue
+        vals = df[col].values
+        al   = cfg["alarm"]
+
+        entry = {
+            "sensor":      col,
+            "label":       cfg["label"],
+            "unit":        cfg["unit"],
+            "criticality": cfg["criticality"],
+        }
+
+        if cfg["alarm_dir"] == "max":
+            n_over = int((vals >= al).sum())
+            if n_over > 0:
+                exceeds_max.append({
+                    **entry,
+                    "over_max_pct":  round(100 * n_over / n, 2),
+                    "alarm":         al,
+                    "threshold_max": al,
+                    "threshold_min": None,
+                })
+        else:
+            n_under = int((vals <= al).sum())
+            if n_under > 0:
+                exceeds_min.append({
+                    **entry,
+                    "under_min_pct": round(100 * n_under / n, 2),
+                    "alarm":         al,
+                    "threshold_min": al,
+                    "threshold_max": None,
+                })
+
+    return {
+        "total_records":  n,
+        "exceeds_max":    exceeds_max,
+        "exceeds_min":    exceeds_min,
+        "faulty_sensors": faulty_sensors,
+    }
+
+
+# ─────────────────────────────────────────────────────────────
+# LISTE DES EPISODES
+# ─────────────────────────────────────────────────────────────
+
+@router.get("/defauts/episodes")
+def defauts_episodes(
+    anomaly_level: int = Query(2, ge=1, le=3,
+                               description="Niveau min pour considerer comme anomalie"),
+    max_episodes:  int = Query(100, ge=1, le=500),
+):
+    """
+    Liste des episodes de panne avec :
+      - date debut/fin
+      - duree en minutes
+      - capteurs impliques
+      - niveau max atteint
+    """
+    df     = _load()
+    labels = label_points(df)
+    binary = clean_episodes(labels, anomaly_level=anomaly_level)
+    episodes = _extract_episodes(binary, df["Date"].values,
+                                  labels=labels, df=df,
+                                  max_eps=max_episodes)
+    return {
+        "anomaly_level": anomaly_level,
+        "nb_episodes":   len(episodes),
+        "episodes":      episodes,
+    }
+
+
+# ─────────────────────────────────────────────────────────────
+# STATS PAR CAPTEUR
+# ─────────────────────────────────────────────────────────────
+
+@router.get("/defauts/capteur/{col}")
+def defauts_capteur(col: str):
+    """
+    Statistiques d un capteur sur la periode historique :
+      - min/max/mean/std
+      - % du temps en zone normale / pre-alerte / anomalie / critique
+      - nombre de depassements d alarme
+    """
+    if col not in SENSORS_CONFIG:
+        raise HTTPException(status_code=404,
+                            detail=f"Capteur inconnu : {col}")
+
+    df  = _load()
+    cfg = SENSORS_CONFIG[col]
+    if col not in df.columns:
+        raise HTTPException(status_code=422,
+                            detail=f"Colonne {col} absente des donnees.")
+
+    vals = df[col].values
+    n    = len(vals)
+    al   = cfg["alarm"]
+    mn   = cfg["min_normal"]
+    mx   = cfg["max_normal"]
+
+    if cfg["alarm_dir"] == "max":
+        n_critique  = int((vals >= al).sum())
+        n_anomalie  = int(((vals >= mx) & (vals < al)).sum())
+        n_prealerte = int(((vals >= mn + (mx - mn) * 0.90) & (vals < mx)).sum())
+    else:
+        n_critique  = int((vals <= al).sum())
+        n_anomalie  = int(((vals <= mn) & (vals > al)).sum())
+        n_prealerte = int(((vals <= mx - (mx - mn) * 0.90) & (vals > mn)).sum())
+
+    n_normal = n - n_critique - n_anomalie - n_prealerte
+
+    return {
+        "col":        col,
+        "label":      cfg["label"],
+        "unit":       cfg["unit"],
+        "nb_points":  n,
+        "statistiques": {
+            "min":   _safe(float(vals.min())),
+            "max":   _safe(float(vals.max())),
+            "mean":  _safe(float(vals.mean())),
+            "std":   _safe(float(vals.std())),
+        },
+        "repartition": {
+            "Normal":      n_normal,
+            "Pre-alerte":  n_prealerte,
+            "Anomalie":    n_anomalie,
+            "Critique":    n_critique,
+        },
+        "pourcentages": {
+            "Normal":     round(100 * n_normal     / n, 2),
+            "Pre-alerte": round(100 * n_prealerte  / n, 2),
+            "Anomalie":   round(100 * n_anomalie   / n, 2),
+            "Critique":   round(100 * n_critique   / n, 2),
+        },
+        "seuils": {
+            "min_normal": mn,
+            "max_normal": mx,
+            "alarm":      al,
+            "alarm_dir":  cfg["alarm_dir"],
+        },
+    }
+
+
+# ─────────────────────────────────────────────────────────────
+# HELPER : EXTRACTION DES EPISODES
+# ─────────────────────────────────────────────────────────────
+
+def _extract_episodes(binary: np.ndarray,
+                       dates:  np.ndarray,
+                       labels: np.ndarray = None,
+                       df: pd.DataFrame  = None,
+                       max_eps: int       = 500) -> List[Dict]:
+    """
+    Extrait la liste des episodes de panne (binary == 1).
+    """
+    episodes = []
+    i = 0
+    while i < len(binary) and len(episodes) < max_eps:
+        if binary[i] == 1:
+            j = i
+            while j < len(binary) and binary[j] == 1:
+                j += 1
+            # Episode [i, j)
+            date_debut = pd.Timestamp(dates[i])
+            date_fin   = pd.Timestamp(dates[j - 1])
+            duree_min  = (j - i) * FREQ_MIN
+
+            ep = {
+                "id":         len(episodes) + 1,
+                "date_debut": date_debut.strftime("%Y-%m-%dT%H:%M:%S"),
+                "date_fin":   date_fin.strftime("%Y-%m-%dT%H:%M:%S"),
+                "duree_min":  duree_min,
+                "nb_points":  j - i,
+            }
+
+            # Niveau max
+            if labels is not None:
+                level_max = int(labels[i:j].max())
+                ep["niveau_max"]  = level_max
+                ep["niveau_name"] = LABEL_NAMES.get(level_max, "?")
+
+            # Capteurs impliques
+            if df is not None and labels is not None:
+                impliques = []
+                sub = df.iloc[i:j]
+                for col, cfg in SENSORS_CONFIG.items():
+                    if col not in df.columns:
+                        continue
+                    v   = sub[col].values
+                    al  = cfg["alarm"]
+                    if cfg["alarm_dir"] == "max":
+                        n_al = int((v >= al).sum())
+                    else:
+                        n_al = int((v <= al).sum())
+                    if n_al > 0:
+                        impliques.append({
+                            "col":       col,
+                            "label":     cfg["label"],
+                            "n_alarmes": n_al,
+                        })
+                ep["capteurs_impliques"] = impliques
+
+            episodes.append(ep)
+            i = j
+        else:
+            i += 1
+
+    return episodes

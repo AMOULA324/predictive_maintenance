@@ -1,87 +1,120 @@
 # ============================================================
 # routers/upload.py
-# Gestion de l'upload des fichiers Excel de capteurs
+# Upload d'un fichier Excel de donnees capteurs
+# POST /api/upload  → sauvegarde + validation + resume
 # ============================================================
 
 import os
-import uuid
 import shutil
-from fastapi import APIRouter, UploadFile, File, HTTPException
-from typing import List
+import tempfile
 
-from utils.data_processing import load_excel_file, check_file_content
-from utils.thresholds import SENSORS_CONFIG
+import pandas as pd
+from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
+
+from utils.data_processing import load_data, clean_data, label_points
+from utils.thresholds import FEATURE_COLS, LABEL_NAMES
 
 router = APIRouter()
 
-# Dossier où on sauvegarde les fichiers uploadés
-UPLOAD_DIR = "uploaded_files"
+# Dossier de stockage temporaire du fichier courant
+UPLOAD_DIR = "uploads"
+CURRENT_FILE = os.path.join(UPLOAD_DIR, "current_data.xlsx")
+
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-# Colonnes attendues dans les fichiers Excel
-REQUIRED_COLUMNS = list(SENSORS_CONFIG.keys()) + ["Date"]
 
-
-@router.post("/")
-async def upload_files(files: List[UploadFile] = File(...)):
+@router.post("/upload")
+@router.post("/upload/")
+async def upload_file(file: UploadFile = File(...)):
     """
-    Reçoit plusieurs fichiers Excel, les sauvegarde et vérifie leur contenu.
-    Retourne la liste des fichiers avec leur statut de validation.
+    Telecharge un fichier Excel (.xlsx / .xls) de donnees capteurs.
+
+    Retourne :
+      - nb_points    : nombre de points apres nettoyage
+      - date_debut   : premiere date
+      - date_fin     : derniere date
+      - colonnes     : colonnes detectees
+      - label_counts : repartition des labels (0/1/2/3)
     """
-    results = []
+    # Verifier l extension
+    if not file.filename.lower().endswith((".xlsx", ".xls")):
+        raise HTTPException(
+            status_code=400,
+            detail="Seuls les fichiers .xlsx et .xls sont acceptes.",
+        )
 
-    for file in files:
-        # Vérification du format (.xlsx ou .xls uniquement)
-        if not file.filename.endswith((".xlsx", ".xls")):
-            results.append({
-                "filename": file.filename,
-                "valid": False,
-                "error": "Format non supporté. Utilisez .xlsx ou .xls"
-            })
-            continue
+    # Sauvegarder dans un temp puis valider avant de remplacer
+    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".xlsx")
+    try:
+        with os.fdopen(tmp_fd, "wb") as f:
+            content = await file.read()
+            f.write(content)
 
-        # Sauvegarde du fichier avec un nom unique
-        file_id = str(uuid.uuid4())
-        save_path = os.path.join(UPLOAD_DIR, f"{file_id}_{file.filename}")
+        # Validation : chargement + nettoyage
+        df = load_data(tmp_path)
+        if len(df) == 0:
+            raise HTTPException(
+                status_code=422,
+                detail="Le fichier ne contient aucune ligne valide.",
+            )
 
-        try:
-            with open(save_path, "wb") as buffer:
-                shutil.copyfileobj(file.file, buffer)
+        missing = [c for c in FEATURE_COLS if c not in df.columns]
+        if missing:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Colonnes capteurs manquantes : {missing}. "
+                       f"Colonnes detectees : {list(df.columns)}",
+            )
 
-            # Chargement et validation du contenu
-            df = load_excel_file(save_path)
-            validation = check_file_content(df, REQUIRED_COLUMNS)
+        df_clean = clean_data(df)
+        labels   = label_points(df_clean)
 
-            results.append({
-                "filename": file.filename,
-                "file_id": file_id,
-                "saved_path": save_path,
-                "valid": True,  # On accepte le fichier même si colonnes partielles
-                "rows": validation["rows"],
-                "columns": validation["columns_found"],
-                "date_range": validation["date_range"],
-                "content_ok": validation["valid"],
-            })
+        unique, counts = zip(*sorted(
+            {int(l): int((labels == l).sum()) for l in set(labels)}.items()
+        ))
 
-        except Exception as e:
-            results.append({
-                "filename": file.filename,
-                "valid": False,
-                "error": str(e)
-            })
+        # Remplacer le fichier courant
+        shutil.copy2(tmp_path, CURRENT_FILE)
 
-    return {"files": results, "total": len(results)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500,
+                            detail=f"Erreur lors du traitement : {str(e)}")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    return JSONResponse({
+        "success":     True,
+        "filename":    file.filename,
+        "nb_points":   len(df_clean),
+        "date_debut":  str(df_clean["Date"].min()),
+        "date_fin":    str(df_clean["Date"].max()),
+        "colonnes":    list(df_clean.columns),
+        "label_counts": {
+            LABEL_NAMES.get(l, str(l)): int(c)
+            for l, c in zip(unique, counts)
+        },
+    })
 
 
-@router.get("/list")
-def list_uploaded_files():
-    """Retourne la liste de tous les fichiers déjà uploadés."""
-    files = []
-    for fname in os.listdir(UPLOAD_DIR):
-        fpath = os.path.join(UPLOAD_DIR, fname)
-        files.append({
-            "filename": fname,
-            "size_kb": round(os.path.getsize(fpath) / 1024, 1),
-            "path": fpath,
-        })
-    return {"files": files}
+@router.get("/upload/status")
+def upload_status():
+    """Indique si un fichier de donnees est disponible."""
+    exists = os.path.isfile(CURRENT_FILE)
+    if not exists:
+        return {"file_loaded": False}
+
+    try:
+        df = load_data(CURRENT_FILE)
+        df = clean_data(df)
+        return {
+            "file_loaded": True,
+            "nb_points":   len(df),
+            "date_debut":  str(df["Date"].min()),
+            "date_fin":    str(df["Date"].max()),
+        }
+    except Exception as e:
+        return {"file_loaded": False, "error": str(e)}

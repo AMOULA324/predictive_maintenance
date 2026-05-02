@@ -1,6 +1,6 @@
 import React, { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { uploadFiles } from '../services/api'
+import { uploadFile } from '../services/api'
 
 const SENSORS = [
   'CH994.P1.Pression huile moteur',
@@ -25,7 +25,7 @@ export default function PredictionFilesPage() {
   async function handlePredict() {
     if (!files.length) { setError('Sélectionnez au moins un fichier.'); return }
     setLoading(true); setError(null)
-    try { await uploadFiles(files); setSuccess(true); setTimeout(()=>navigate('/resultats'),1000) }
+    try { await uploadFile(files[0]); setSuccess(true); setTimeout(()=>navigate('/resultats'),1000) }
     catch { setError('Erreur. Vérifiez que le backend est démarré.') }
     finally { setLoading(false) }
   }
